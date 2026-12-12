@@ -1,6 +1,6 @@
 // lib/analysis/log-parser.ts
 
-import { DropkickReader, KMLDataV1, GeodeticCoordinates, ReaderState, DeviceStateTransition, IM2Packet, IMUPacket } from './dropkick-reader';
+import { DropkickReader, KMLDataV1, GeodeticCoordinates, ReaderState, DeviceStateTransition, IM2Packet, IMUPacket, MagPacket } from './dropkick-reader';
 
 export interface TimeSeriesPoint {
   timestamp: number; // Seconds from log start
@@ -56,6 +56,9 @@ export interface ParsedLogData {
   // full-rate vector stream, unlike `acceleration` (magnitude, resampled
   // onto GNSS-entry cadence). Torso-orientation estimation needs these.
   imuPackets: IMUPacket[];
+
+  // Calibrated magnetometer packets (from $PMAG sentences, 20Hz, uT; empty when mag_mode=0)
+  magPackets?: MagPacket[];
 }
 
 export class LogParser {
@@ -233,6 +236,7 @@ export class LogParser {
         stateTransitions: reader.stateTransitions,
         im2Packets: reader.im2Packets,
         imuPackets: reader.imuPackets,
+        magPackets: reader.magPackets,
       };
 
     } catch (error) {

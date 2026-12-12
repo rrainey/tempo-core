@@ -1,12 +1,28 @@
 // lib/formation/orientation-estimator.ts
 //
-// Estimates skydiver body orientation from AHRS quaternion data ($PIM2)
-// and raw accelerometer data (KMLDataV1.accel_mps2).
+// Estimates skydiver body orientation in the Base Exit Frame (active rotation
+// Body → Base Exit Frame, matching Three.js Object3D.quaternion).
 //
-// See docs/tempo-imu-orientation-estimation.md for algorithm design.
+// Primary path: estimateFormationPose() delegates to the unified pose
+// calibration engine in analysis/torso-orientation.ts (pocket-agnostic
+// two-regime specific-force calibration, wind + gyro-drift heading fit, and
+// offline 20 Hz AHRS fallback for legacy v110 logs).
+//
+// Legacy entry points (estimateOrientation, interpolateQuaternionsToTimePoints,
+// calibrateOrientationHumanAssisted, interpolateQuaternionsHumanAssisted) are
+// preserved with their quaternion convention and rotation-order bugs fixed.
 
-import type { KMLDataV1, IM2Packet } from '../analysis/dropkick-reader';
+import type { KMLDataV1, IM2Packet, IMUPacket } from '../analysis/dropkick-reader';
 import type { JumpEvents } from '../analysis/event-detector';
+import type { GPSPoint } from '../analysis/log-parser';
+import {
+  estimateTorsoCalibration,
+  torsoQuatInBaseExitFrame,
+  type ImuSample,
+  type TrackSample,
+  type QuatSample,
+  type TorsoCalibration,
+} from '../analysis/torso-orientation';
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -31,9 +47,21 @@ export interface QuaternionSample {
 export interface OrientationEstimate {
   q_D_to_B: Quaternion;          // Fixed rotation: Device frame → Body frame
   q_NED_to_R: Quaternion | null; // Heading correction: NED → AHRS reference frame
-  quality: number;                // 0–1, based on orthogonality of raw axes
+  quality: number;                // 0–1, based on inter-axis geometry
   freefallWindowUsed: [number, number];
   landingWindowUsed: [number, number];
+}
+
+export interface FormationPoseInput {
+  imuPackets: IMUPacket[];
+  im2Packets: IM2Packet[];
+  gps: GPSPoint[];
+  logVersion?: number;
+}
+
+export interface FormationPoseResult {
+  samples: QuaternionSample[];
+  calibration: TorsoCalibration;
 }
 
 // ─── Quaternion Math ────────────────────────────────────────────
@@ -138,37 +166,143 @@ function vecNormalize(v: Vec3): Vec3 {
   return { x: v.x / len, y: v.y / len, z: v.z / len };
 }
 
-// ─── Body Axis Estimation ───────────────────────────────────────
+function yawQuaternion(angle_deg: number): Quaternion {
+  const halfAngle = (angle_deg * Math.PI / 180) / 2;
+  return { w: Math.cos(halfAngle), x: 0, y: 0, z: Math.sin(halfAngle) };
+}
 
 /**
- * Gravity direction in the AHRS reference frame.
+ * Binary-search bracket + SLERP for a sorted QuaternionSample[] array.
+ */
+function slerpSampleAt(sorted: QuaternionSample[], targetT: number): Quaternion | null {
+  if (sorted.length === 0) return null;
+  if (targetT < sorted[0].timeOffset || targetT > sorted[sorted.length - 1].timeOffset) {
+    return null;
+  }
+  if (sorted.length === 1) return sorted[0].q;
+
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid].timeOffset <= targetT) lo = mid; else hi = mid;
+  }
+  const before = sorted[lo];
+  const after = sorted[hi];
+  const dt = after.timeOffset - before.timeOffset;
+  const t = dt > 0 ? (targetT - before.timeOffset) / dt : 0;
+  return slerp(before.q, after.q, t);
+}
+
+// ─── Unified Formation Pose Estimator (Recommended) ────────────
+
+/**
+ * Estimate body orientation quaternions (active Body → Base Exit Frame) for a
+ * formation participant using the unified torso-orientation calibration engine:
+ *   - Full-rate 20 Hz $PIMU pocket-agnostic two-phase mounting (canopy + freefall)
+ *   - Multi-leg canopy wind + linear gyro yaw-drift heading calibration
+ *     (with final-approach into-the-wind and single-window fallbacks)
+ *   - Automatic offline 20 Hz AHRS recovery for v110 / missing $PIM2 logs
  *
- * Madgwick Fusion is configured for NED (North-East-Down) convention:
- * X=North, Y=East, Z=Down.  Gravity points along +Z.
+ * Output quaternions map Body local vectors → Base Exit Frame (matching
+ * FormationViewer's Three.js Object3D.quaternion after baseQuatToWorld).
+ */
+export function estimateFormationPose(
+  input: FormationPoseInput,
+  jumpEvents: JumpEvents,
+  targetTimeOffsets: number[],
+  jumpRunTrack_degT: number,
+  options: { allowOfflineAhrs?: boolean; maxTiltResidual_deg?: number } = {},
+): FormationPoseResult | null {
+  const exit = jumpEvents.exitOffsetSec;
+  const deploy = jumpEvents.deploymentOffsetSec;
+  const landing = jumpEvents.landingOffsetSec;
+  if (exit == null || deploy == null || landing == null) return null;
+
+  const imu: ImuSample[] = input.imuPackets
+    .filter(p => p.timeOffset !== undefined)
+    .map(p => ({
+      t: p.timeOffset!,
+      ax: p.accX_mps2,
+      ay: p.accY_mps2,
+      az: p.accZ_mps2,
+      gx: p.rotX_rps,
+      gy: p.rotY_rps,
+      gz: p.rotZ_rps,
+    }));
+
+  const track: TrackSample[] = input.gps
+    .filter(p => p.groundTrack_degT !== undefined && p.groundspeed_kmph !== undefined)
+    .map(p => ({
+      t: p.timestamp,
+      track_degT: p.groundTrack_degT!,
+      speed_mps: p.groundspeed_kmph! / 3.6,
+    }));
+
+  const quat: QuatSample[] = input.im2Packets
+    .filter(p => p.timeOffset !== undefined)
+    .map(p => ({
+      t: p.timeOffset!,
+      w: p.q0,
+      x: p.q1,
+      y: p.q2,
+      z: p.q3,
+    }));
+
+  const ffDur = deploy - exit;
+  const ffStart = exit + Math.min(10, Math.max(4, ffDur * 0.25));
+  const ffEnd = deploy - Math.min(4, Math.max(2, ffDur * 0.15));
+  const freefallRange: [number, number] | undefined =
+    ffEnd - ffStart >= 2 ? [ffStart, ffEnd] : undefined;
+
+  const cal = estimateTorsoCalibration(imu, track, quat, deploy + 20, landing - 8, {
+    logVersion: input.logVersion,
+    freefall: freefallRange,
+    allowOfflineAhrs: options.allowOfflineAhrs ?? true,
+    finalApproachWindow: [landing - 18, landing - 5],
+  });
+  if (!cal) return null;
+
+  const maxTilt = options.maxTiltResidual_deg ?? 15;
+  if (cal.tiltResidual_deg > maxTilt) return null;
+
+  const activeQuat = (cal.resolvedQuat ?? quat)
+    .slice()
+    .sort((a, b) => a.t - b.t);
+  if (activeQuat.length < 2) return null;
+
+  // Convert full 20 Hz stream to Base Exit Frame quaternions (active Body→BEF)
+  const befSeries: QuaternionSample[] = activeQuat.map(qs => {
+    const [w, x, y, z] = torsoQuatInBaseExitFrame(qs, cal, jumpRunTrack_degT);
+    return { timeOffset: qs.t, q: { w, x, y, z } };
+  });
+
+  // SLERP onto requested GNSS time points
+  const samples: QuaternionSample[] = [];
+  for (const targetT of targetTimeOffsets) {
+    const q = slerpSampleAt(befSeries, targetT);
+    if (q) samples.push({ timeOffset: targetT, q });
+  }
+
+  return { samples, calibration: cal };
+}
+
+// ─── Legacy Automatic Estimator (Fixed Quaternion Convention) ───
+
+/**
+ * Gravity direction in the AHRS NED reference frame (+Z = down).
  *
- * The AHRS quaternion q rotates from Earth (NED) → Sensor (Device).
- * We rotate this gravity vector into device frame to find where "down"
- * points in the device's coordinate system.
+ * Fusion AHRS logs q_E←D (Sensor → Earth): v_earth = q ⊗ v_sensor ⊗ q*.
+ * Therefore Earth → Sensor is conj(q): v_sensor = q* ⊗ v_earth ⊗ q.
  */
 const GRAVITY_IN_REF_FRAME: Vec3 = { x: 0, y: 0, z: 1 };
 
-/**
- * Estimate body +X_b axis from stable freefall.
- *
- * During stable belly-to-earth freefall, body +X_b (out of chest) points
- * approximately straight down. The AHRS quaternion q(t) represents
- * Earth→Sensor. We rotate the gravity reference vector into device frame
- * via each quaternion sample, then average over the stable window.
- *
- * Returns the mean gravity direction in device frame (= body +X_b estimate).
- */
 function estimateBodyXAxis(
   im2Packets: IM2Packet[],
   freefallWindow: [number, number]
 ): Vec3 | null {
   const [tStart, tEnd] = freefallWindow;
 
-  // Filter packets within the freefall window
   const samples = im2Packets.filter(
     p => p.timeOffset !== undefined && p.timeOffset >= tStart && p.timeOffset <= tEnd
   );
@@ -178,12 +312,11 @@ function estimateBodyXAxis(
     return null;
   }
 
-  // Accumulate gravity direction in device frame
   let sum: Vec3 = { x: 0, y: 0, z: 0 };
   for (const s of samples) {
-    // q represents Earth→Sensor (Fusion convention)
-    const q: Quaternion = { w: s.q0, x: s.q1, y: s.q2, z: s.q3 };
-    const gravInDevice = quaternionRotateVector(q, GRAVITY_IN_REF_FRAME);
+    // Fusion $PIM2 is Sensor→Earth; conjugate rotates Earth→Sensor.
+    const q_E_to_D = qConjugate({ w: s.q0, x: s.q1, y: s.q2, z: s.q3 });
+    const gravInDevice = quaternionRotateVector(q_E_to_D, GRAVITY_IN_REF_FRAME);
     sum = vecAdd(sum, gravInDevice);
   }
 
@@ -195,27 +328,15 @@ function estimateBodyXAxis(
     return null;
   }
 
-  console.log(`[Orientation] Body +X_b from freefall (${samples.length} samples): mean magnitude=${len.toFixed(3)}`);
   return vecNormalize(mean);
 }
 
-/**
- * Estimate body +Z_b axis from prior-landing accelerometer data.
- *
- * Under canopy near landing (150–50 ft AGL), the jumper hangs approximately
- * upright. The accelerometer reads −g in the direction of body +Z_b (down
- * when standing). So: ẑ_b = normalize(−mean(accel)).
- *
- * Uses raw accelerometer data from KMLDataV1.accel_mps2 (already averaged
- * per GNSS interval), NOT the quaternion.
- */
 function estimateBodyZAxis(
   kmlEntries: KMLDataV1[],
   landingWindow: [number, number]
 ): Vec3 | null {
   const [tStart, tEnd] = landingWindow;
 
-  // Filter entries within the landing window that have accelerometer data
   const entries = kmlEntries.filter(
     e => e.timeOffset >= tStart && e.timeOffset <= tEnd && e.accel_mps2 !== null
   );
@@ -225,74 +346,43 @@ function estimateBodyZAxis(
     return null;
   }
 
-  // Accumulate accelerometer readings
   let sum: Vec3 = { x: 0, y: 0, z: 0 };
   for (const e of entries) {
-    const a = e.accel_mps2!;
-    sum = vecAdd(sum, a);
+    sum = vecAdd(sum, e.accel_mps2!);
   }
 
   const mean = vecScale(sum, 1 / entries.length);
-
-  // Verify roughly 1g magnitude (9.81 ± 3 m/s²)
   const mag = vecLength(mean);
   if (mag < 6 || mag > 13) {
     console.warn(`[Orientation] Accel magnitude out of range in landing window: ${mag.toFixed(2)} m/s²`);
     return null;
   }
 
-  // Body +Z_b = normalize(−mean(accel))
-  // Accelerometer reads −g in the gravity direction when quasi-steady
-  const negMean = vecScale(mean, -1);
-  console.log(`[Orientation] Body +Z_b from landing accel (${entries.length} samples): accel magnitude=${mag.toFixed(2)} m/s²`);
-  return vecNormalize(negMean);
+  return vecNormalize(vecScale(mean, -1));
 }
 
-// ─── Axis Orthogonalization & Rotation Matrix ───────────────────
-
-/**
- * Orthogonalize x̂ and ẑ body axes, prioritizing ẑ (more reliable).
- * Returns three orthonormal body axes in device frame.
- */
 function orthogonalizeAxes(
   xRaw: Vec3,
   zRaw: Vec3
 ): { xHat: Vec3; yHat: Vec3; zHat: Vec3 } {
-  // Keep ẑ as-is (directly from accelerometer, high confidence)
   const zHat = vecNormalize(zRaw);
-
-  // Remove ẑ component from x̂ to enforce orthogonality
   const xPrime = vecAdd(xRaw, vecScale(zHat, -vecDot(xRaw, zHat)));
   const xHat = vecNormalize(xPrime);
-
-  // Complete right-handed system: ŷ = ẑ × x̂
   const yHat = vecNormalize(vecCross(zHat, xHat));
-
   return { xHat, yHat, zHat };
 }
 
-/**
- * Convert three orthonormal column vectors (body axes in device frame)
- * to a quaternion representing the rotation from Device → Body frame.
- *
- * R_B→D = [x̂ | ŷ | ẑ] (columns = body axes in device coords)
- * R_D→B = R_B→D^T
- *
- * We convert R_D→B to a quaternion using Shepperd's method.
- */
 function rotationMatrixToQuaternion(
   xHat: Vec3,
   yHat: Vec3,
   zHat: Vec3
 ): Quaternion {
-  // R_D→B: rows are body axes in device coords
-  // r[row][col]
+  // R_D→B: rows are body axes expressed in device coords
   const r00 = xHat.x, r01 = xHat.y, r02 = xHat.z;
   const r10 = yHat.x, r11 = yHat.y, r12 = yHat.z;
   const r20 = zHat.x, r21 = zHat.y, r22 = zHat.z;
 
   const trace = r00 + r11 + r22;
-
   let w: number, x: number, y: number, z: number;
 
   if (trace > 0) {
@@ -324,28 +414,20 @@ function rotationMatrixToQuaternion(
   return qNormalize({ w, x, y, z });
 }
 
-// ─── Flight Window Detection ────────────────────────────────────
-
-/**
- * Find the stable freefall window for +X_b estimation.
- * Default: exit+12s to min(exit+22s, deployment-20s).
- * Must have at least 3s of usable window.
- */
-function getFreefallWindow(
-  jumpEvents: JumpEvents
-): [number, number] | null {
+function getFreefallWindow(jumpEvents: JumpEvents): [number, number] | null {
   if (jumpEvents.exitOffsetSec === undefined) return null;
 
-  const start = jumpEvents.exitOffsetSec + 12;
+  const ffDur =
+    jumpEvents.deploymentOffsetSec !== undefined
+      ? jumpEvents.deploymentOffsetSec - jumpEvents.exitOffsetSec
+      : 40;
+  const start = jumpEvents.exitOffsetSec + Math.min(12, Math.max(4, ffDur * 0.25));
+  const end =
+    jumpEvents.deploymentOffsetSec !== undefined
+      ? Math.min(start + 10, jumpEvents.deploymentOffsetSec - Math.min(5, Math.max(2, ffDur * 0.15)))
+      : start + 10;
 
-  let end: number;
-  if (jumpEvents.deploymentOffsetSec !== undefined) {
-    end = Math.min(jumpEvents.exitOffsetSec + 22, jumpEvents.deploymentOffsetSec - 20);
-  } else {
-    end = jumpEvents.exitOffsetSec + 22;
-  }
-
-  if (end - start < 3) {
+  if (end - start < 2) {
     console.warn(`[Orientation] Freefall window too short: ${(end - start).toFixed(1)}s`);
     return null;
   }
@@ -353,30 +435,18 @@ function getFreefallWindow(
   return [start, end];
 }
 
-/**
- * Find the prior-landing window (150–50 ft AGL) for +Z_b estimation.
- * Scans KML entries for the altitude range using baroAlt_ft (AGL).
- */
-function getLandingWindow(
-  kmlEntries: KMLDataV1[]
-): [number, number] | null {
-  // Find entries in the 150–50 ft AGL range, searching from the end
-  // (we want the final approach, not any earlier pass through this altitude)
+function getLandingWindow(kmlEntries: KMLDataV1[]): [number, number] | null {
   let windowStart: number | null = null;
   let windowEnd: number | null = null;
 
-  // Scan backwards to find the last time we were in this altitude band
   for (let i = kmlEntries.length - 1; i >= 0; i--) {
     const alt = kmlEntries[i].baroAlt_ft;
     if (alt === null) continue;
 
     if (alt >= 50 && alt <= 150) {
-      if (windowEnd === null) {
-        windowEnd = kmlEntries[i].timeOffset;
-      }
+      if (windowEnd === null) windowEnd = kmlEntries[i].timeOffset;
       windowStart = kmlEntries[i].timeOffset;
     } else if (windowEnd !== null) {
-      // We've left the band — stop
       break;
     }
   }
@@ -389,43 +459,16 @@ function getLandingWindow(
   return [windowStart, windowEnd];
 }
 
-/**
- * Find the final-approach window for heading estimation.
- * Uses landing - 15s to landing - 5s: the jumper is on straight-in
- * final, stable, and not maneuvering.
- */
-function getFinalApproachWindow(
-  jumpEvents: JumpEvents
-): [number, number] | null {
+function getFinalApproachWindow(jumpEvents: JumpEvents): [number, number] | null {
   if (jumpEvents.landingOffsetSec === undefined) return null;
 
   const start = jumpEvents.landingOffsetSec - 15;
   const end = jumpEvents.landingOffsetSec - 5;
 
-  if (start < 0 || end - start < 3) {
-    console.warn(`[Orientation] Final approach window too short or invalid`);
-    return null;
-  }
-
+  if (start < 0 || end - start < 3) return null;
   return [start, end];
 }
 
-/**
- * Estimate the heading correction quaternion q_NED→R.
- *
- * During final approach (landing - 15s to landing - 5s), the jumper faces
- * into the direction of travel.  We compare:
- *   - Body +X_b heading in R-frame (from q_D→B ⊗ q_R→D)
- *   - GPS ground track heading (from $GNVTG, in NED)
- *
- * The difference is the yaw angle between R and NED.  q_NED→R is a
- * rotation about the gravity axis (NED +Z = down) by that offset.
- *
- * @param im2Packets   Raw $PIM2 quaternion samples with timeOffset
- * @param kmlEntries   Parsed log entries (for GPS ground track)
- * @param q_D_to_B     Estimated device-to-body rotation
- * @param jumpEvents   Detected jump events (for landing time)
- */
 function estimateHeadingCorrection(
   im2Packets: IM2Packet[],
   kmlEntries: KMLDataV1[],
@@ -436,25 +479,23 @@ function estimateHeadingCorrection(
   if (!window) return null;
 
   const [tStart, tEnd] = window;
-  console.log(`[Orientation] Final approach window: ${tStart.toFixed(1)}s to ${tEnd.toFixed(1)}s`);
 
-  // Collect GPS ground track headings in the window
   const gpsHeadings: number[] = [];
   for (const e of kmlEntries) {
-    if (e.timeOffset >= tStart && e.timeOffset <= tEnd &&
-        e.groundtrack_degT !== null && e.groundtrack_degT !== undefined &&
-        e.groundspeed_kmph !== null && e.groundspeed_kmph !== undefined &&
-        e.groundspeed_kmph > 5) { // require meaningful ground speed
+    if (
+      e.timeOffset >= tStart &&
+      e.timeOffset <= tEnd &&
+      e.groundtrack_degT !== null &&
+      e.groundtrack_degT !== undefined &&
+      e.groundspeed_kmph !== null &&
+      e.groundspeed_kmph !== undefined &&
+      e.groundspeed_kmph > 5
+    ) {
       gpsHeadings.push(e.groundtrack_degT);
     }
   }
+  if (gpsHeadings.length < 3) return null;
 
-  if (gpsHeadings.length < 3) {
-    console.warn(`[Orientation] Too few GPS track samples in final approach: ${gpsHeadings.length}`);
-    return null;
-  }
-
-  // Compute mean GPS heading (circular mean to handle 360°/0° wraparound)
   let sinSum = 0, cosSum = 0;
   for (const h of gpsHeadings) {
     const rad = h * Math.PI / 180;
@@ -463,134 +504,68 @@ function estimateHeadingCorrection(
   }
   const gpsHeading_rad = Math.atan2(sinSum / gpsHeadings.length, cosSum / gpsHeadings.length);
 
-  // Compute mean body +X_b heading in R-frame over the same window.
-  // Body +X_b in R-frame = q_R→B* ⊗ [0, 1,0,0] ⊗ q_R→B, but it's easier
-  // to compute q_R→B = q_D→B ⊗ q_R→D then rotate the +X unit vector.
   const pim2Samples = im2Packets.filter(
     p => p.timeOffset !== undefined && p.timeOffset >= tStart && p.timeOffset <= tEnd
   );
+  if (pim2Samples.length < 10) return null;
 
-  if (pim2Samples.length < 10) {
-    console.warn(`[Orientation] Too few PIM2 samples in final approach: ${pim2Samples.length}`);
-    return null;
-  }
-
-  let bodyHdgSinSum = 0, bodyHdgCosSum = 0;
-  let validCount = 0;
-  const BODY_X: Vec3 = { x: 1, y: 0, z: 0 }; // +X_b in body frame
+  // q_B_to_R = q_D_to_R ⊗ q_B_to_D = q_PIM2 ⊗ conj(q_D_to_B)
+  const q_B_to_D = qConjugate(q_D_to_B);
+  const BODY_X: Vec3 = { x: 1, y: 0, z: 0 };
+  let bodyHdgSinSum = 0, bodyHdgCosSum = 0, validCount = 0;
 
   for (const s of pim2Samples) {
-    const q_R_to_D: Quaternion = { w: s.q0, x: s.q1, y: s.q2, z: s.q3 };
-    const q_R_to_B = computeBodyOrientation(q_D_to_B, q_R_to_D);
-
-    // Body +X_b in R-frame: rotate body X by inverse of q_R_to_B
-    const q_B_to_R = qConjugate(q_R_to_B);
+    const q_D_to_R: Quaternion = { w: s.q0, x: s.q1, y: s.q2, z: s.q3 };
+    const q_B_to_R = qNormalize(qMultiply(q_D_to_R, q_B_to_D));
     const xInR = quaternionRotateVector(q_B_to_R, BODY_X);
 
-    // Project onto horizontal plane (NED convention: X=North, Y=East, Z=Down)
-    // Since R is gravity-aligned, its X-Y plane is horizontal
-    const horizLen = Math.sqrt(xInR.x * xInR.x + xInR.y * xInR.y);
-    if (horizLen < 0.1) continue; // nearly vertical, skip
-
-    const hdg_rad = Math.atan2(xInR.y, xInR.x); // atan2(east, north) = heading from north
+    if (Math.hypot(xInR.x, xInR.y) < 0.1) continue;
+    const hdg_rad = Math.atan2(xInR.y, xInR.x);
     bodyHdgSinSum += Math.sin(hdg_rad);
     bodyHdgCosSum += Math.cos(hdg_rad);
     validCount++;
   }
-
-  if (validCount < 5) {
-    console.warn(`[Orientation] Too few valid heading samples: ${validCount}`);
-    return null;
-  }
+  if (validCount < 5) return null;
 
   const bodyHeading_rad = Math.atan2(bodyHdgSinSum / validCount, bodyHdgCosSum / validCount);
-
-  // The yaw offset: how much to rotate R about its Z-axis (down) to align with NED
   const yawOffset_rad = gpsHeading_rad - bodyHeading_rad;
 
-  console.log(
-    `[Orientation] Heading correction: GPS=${(gpsHeading_rad * 180 / Math.PI).toFixed(1)}°, ` +
-    `body-in-R=${(bodyHeading_rad * 180 / Math.PI).toFixed(1)}°, ` +
-    `yaw offset=${(yawOffset_rad * 180 / Math.PI).toFixed(1)}° ` +
-    `(${gpsHeadings.length} GPS, ${validCount} PIM2 samples)`
-  );
-
-  // q_NED→R is a rotation about the Z-axis (down in NED) by -yawOffset.
-  // q = [cos(θ/2), 0, 0, sin(θ/2)] for rotation about Z by θ.
-  // We want to rotate FROM NED TO R, which is by -yawOffset.
+  // q_NED→R is rotation by -yawOffset about Z (down); q_R→NED is +yawOffset.
   const halfAngle = -yawOffset_rad / 2;
-  return qNormalize({
-    w: Math.cos(halfAngle),
-    x: 0,
-    y: 0,
-    z: Math.sin(halfAngle),
-  });
+  return qNormalize({ w: Math.cos(halfAngle), x: 0, y: 0, z: Math.sin(halfAngle) });
 }
 
-// ─── Main Entry Point ───────────────────────────────────────────
-
 /**
- * Estimate body orientation (R_Device→Body) from AHRS quaternion data
- * and raw accelerometer data.
- *
- * Returns the fixed rotation q_D→B plus quality metrics,
- * or null if estimation fails.
+ * Legacy automatic estimator when only $PIM2 + GNSS-cadence KMLDataV1 are
+ * supplied (prefer estimateFormationPose() when full-rate $PIMU is available).
  */
 export function estimateOrientation(
   im2Packets: IM2Packet[],
   kmlEntries: KMLDataV1[],
   jumpEvents: JumpEvents
 ): OrientationEstimate | null {
-  // Step 1: Determine flight phase windows
   const freefallWindow = getFreefallWindow(jumpEvents);
-  if (!freefallWindow) {
-    console.warn('[Orientation] No usable freefall window — skipping orientation estimation');
-    return null;
-  }
+  if (!freefallWindow) return null;
 
   const landingWindow = getLandingWindow(kmlEntries);
-  if (!landingWindow) {
-    console.warn('[Orientation] No usable landing window — skipping orientation estimation');
-    return null;
-  }
+  if (!landingWindow) return null;
 
-  console.log(`[Orientation] Freefall window: ${freefallWindow[0].toFixed(1)}s to ${freefallWindow[1].toFixed(1)}s`);
-  console.log(`[Orientation] Landing window: ${landingWindow[0].toFixed(1)}s to ${landingWindow[1].toFixed(1)}s`);
-
-  // Step 2: Estimate body axes in device frame
   const xRaw = estimateBodyXAxis(im2Packets, freefallWindow);
   if (!xRaw) return null;
 
   const zRaw = estimateBodyZAxis(kmlEntries, landingWindow);
   if (!zRaw) return null;
 
-  // Step 3: Quality metric — angle between raw axes should be ~90°
-  const rawDot = Math.abs(vecDot(xRaw, zRaw));
-  const angleDeg = Math.acos(Math.min(rawDot, 1)) * 180 / Math.PI;
+  const rawDot = Math.max(-1, Math.min(1, vecDot(xRaw, zRaw)));
+  const angleDeg = Math.acos(rawDot) * 180 / Math.PI;
+  if (angleDeg < 45 || angleDeg > 125) return null;
+
   const deviationFrom90 = Math.abs(90 - angleDeg);
-  const quality = Math.max(0, Math.min(1, 1 - deviationFrom90 / 30));
+  const quality = Math.max(0, Math.min(1, 1 - deviationFrom90 / 45));
 
-  console.log(`[Orientation] Raw axis angle: ${angleDeg.toFixed(1)}° (ideal=90°), quality=${quality.toFixed(2)}`);
-
-  if (quality < 0.1) {
-    console.warn('[Orientation] Quality too low — axes nearly parallel, skipping');
-    return null;
-  }
-
-  // Step 4: Orthogonalize and build rotation matrix → quaternion
   const { xHat, yHat, zHat } = orthogonalizeAxes(xRaw, zRaw);
   const q_D_to_B = rotationMatrixToQuaternion(xHat, yHat, zHat);
-
-  console.log(`[Orientation] Estimated q_D→B: w=${q_D_to_B.w.toFixed(4)}, x=${q_D_to_B.x.toFixed(4)}, y=${q_D_to_B.y.toFixed(4)}, z=${q_D_to_B.z.toFixed(4)}`);
-
-  // Step 5: Heading correction — solve yaw offset between R and NED
-  // using GPS ground track during final approach
   const q_NED_to_R = estimateHeadingCorrection(im2Packets, kmlEntries, q_D_to_B, jumpEvents);
-  if (q_NED_to_R) {
-    console.log(`[Orientation] Estimated q_NED→R: w=${q_NED_to_R.w.toFixed(4)}, x=${q_NED_to_R.x.toFixed(4)}, y=${q_NED_to_R.y.toFixed(4)}, z=${q_NED_to_R.z.toFixed(4)}`);
-  } else {
-    console.warn('[Orientation] Heading correction unavailable — orientation will have arbitrary heading');
-  }
 
   return {
     q_D_to_B,
@@ -601,129 +576,71 @@ export function estimateOrientation(
   };
 }
 
-// ─── Human-Assisted Orientation Estimation ─────────────────────
+// ─── Human-Assisted Orientation Estimation (Fixed Rotation Order) ─
 
-/**
- * Result of human-assisted orientation calibration.
- * q_ref is the AHRS quaternion at calibration time.  Orientation at any
- * time t is the relative rotation: q_R_to_D(t) ⊗ conj(q_ref).
- * At t_cal this gives identity — the mesh's belly-down default pose.
- */
 export interface HumanAssistedCalibration {
-  q_ref: Quaternion;              // q_R_to_D at calibration time
+  q_ref: Quaternion;              // q_D→R (Sensor→Earth) at calibration time
   calibrationTimeOffset: number;
 }
 
-/**
- * Perform human-assisted orientation calibration.
- *
- * The user asserts that at calibrationTimeOffset, all jumpers are in
- * stable belly-to-earth freefall.  We record the AHRS quaternion at
- * that moment as the reference.  Orientation at any time t is then
- * the relative rotation from calibration:
- *
- *   orientation_q(t) = q_R_to_D(t) ⊗ conj(q_ref)
- *
- * At t_cal this yields identity — the mesh's belly-down default pose.
- * At other times it tracks how the device (and body) have rotated
- * relative to that belly-down reference.
- *
- * The accel vector is used to validate the calibration point (confirm
- * the jumper is in steady flight with ~1g reading).
- */
 export function calibrateOrientationHumanAssisted(
   kmlEntries: KMLDataV1[],
   im2Packets: IM2Packet[],
   calibrationTimeOffset: number,
 ): HumanAssistedCalibration | null {
-  // Validate: check accel magnitude near calibration time
   const accelEntries = kmlEntries.filter(
-    e => e.accel_mps2 !== null &&
-         e.timeOffset >= calibrationTimeOffset - 0.5 &&
-         e.timeOffset <= calibrationTimeOffset + 0.5
+    e =>
+      e.accel_mps2 !== null &&
+      e.timeOffset >= calibrationTimeOffset - 0.5 &&
+      e.timeOffset <= calibrationTimeOffset + 0.5
   );
 
   if (accelEntries.length > 0) {
     let accelSum: Vec3 = { x: 0, y: 0, z: 0 };
-    for (const e of accelEntries) {
-      accelSum = vecAdd(accelSum, e.accel_mps2!);
-    }
-    const meanAccel = vecScale(accelSum, 1 / accelEntries.length);
-    const mag = vecLength(meanAccel);
-    console.log(
-      `[Orientation] Human-assisted: accel at t=${calibrationTimeOffset.toFixed(1)}s ` +
-      `(${accelEntries.length} samples): magnitude=${mag.toFixed(2)} m/s² ` +
-      `(expect ~9.8 for stable freefall at terminal)`
-    );
+    for (const e of accelEntries) accelSum = vecAdd(accelSum, e.accel_mps2!);
+    const mag = vecLength(vecScale(accelSum, 1 / accelEntries.length));
     if (mag < 4) {
-      console.warn(`[Orientation] Accel magnitude very low (${mag.toFixed(1)} m/s²) — ` +
-        `jumper may not be at terminal velocity yet`);
+      console.warn(
+        `[Orientation] Accel magnitude very low (${mag.toFixed(1)} m/s²) at t=${calibrationTimeOffset.toFixed(1)}s`
+      );
     }
   }
 
-  // Get AHRS quaternion at calibration time (interpolate PIM2)
   const sorted = im2Packets
     .filter(p => p.timeOffset !== undefined)
-    .sort((a, b) => a.timeOffset! - b.timeOffset!);
+    .sort((a, b) => a.timeOffset! - b.timeOffset!)
+    .map(p => ({ timeOffset: p.timeOffset!, q: { w: p.q0, x: p.q1, y: p.q2, z: p.q3 } }));
 
-  if (sorted.length < 2) {
-    console.warn('[Orientation] Insufficient PIM2 data for calibration');
-    return null;
-  }
-
-  let before = sorted[0];
-  let after = sorted[1];
-  for (let i = 0; i < sorted.length - 1; i++) {
-    if (sorted[i].timeOffset! <= calibrationTimeOffset &&
-        sorted[i + 1].timeOffset! > calibrationTimeOffset) {
-      before = sorted[i];
-      after = sorted[i + 1];
-      break;
-    }
-  }
-
-  const dt = after.timeOffset! - before.timeOffset!;
-  const t = dt > 0 ? (calibrationTimeOffset - before.timeOffset!) / dt : 0;
-  const q_before: Quaternion = { w: before.q0, x: before.q1, y: before.q2, z: before.q3 };
-  const q_after: Quaternion = { w: after.q0, x: after.q1, y: after.q2, z: after.q3 };
-  const q_ref = slerp(q_before, q_after, t);
-
-  console.log(
-    `[Orientation] Human-assisted calibration: q_ref at t=${calibrationTimeOffset.toFixed(1)}s: ` +
-    `w=${q_ref.w.toFixed(4)}, x=${q_ref.x.toFixed(4)}, y=${q_ref.y.toFixed(4)}, z=${q_ref.z.toFixed(4)}`
-  );
+  if (sorted.length < 2) return null;
+  const q_ref = slerpSampleAt(sorted, calibrationTimeOffset);
+  if (!q_ref) return null;
 
   return { q_ref, calibrationTimeOffset };
 }
 
 /**
- * Belly-to-earth rotation in the Base Frame.
- *
- * The mesh at identity is a standing person (chest→+X, head→-Z).
- * During stable belly-to-earth freefall, the chest points toward +Z (earth/down).
- * This is a -90° pitch about the +Y axis (right):
+ * Belly-to-earth active rotation in the Base Frame (Body → BEF):
  *   +X (chest) → +Z (down)
  *   -Z (head)  → +X (forward along track)
  */
 const Q_BELLY_DOWN: Quaternion = {
-  w: Math.cos(-Math.PI / 4),  // cos(-45°) = 0.7071
+  w: Math.cos(-Math.PI / 4),
   x: 0,
-  y: Math.sin(-Math.PI / 4),  // sin(-45°) = -0.7071
+  y: Math.sin(-Math.PI / 4),
   z: 0,
 };
 
 /**
- * Interpolate PIM2 quaternions to time points using human-assisted calibration.
+ * Fallback human-assisted interpolation when full calibration is unavailable.
  *
- * The mesh identity pose is standing (chest→+X).  At calibration time the
- * jumper is belly-to-earth, so we premultiply by Q_BELLY_DOWN.  The AHRS
- * relative rotation from calibration tracks further attitude changes.
+ * Since q_PIM2(t) = q_E←D(t), the Earth-frame relative rotation from t_cal is
+ *   q_delta_earth(t) = q_E←D(t) ⊗ conj(q_E←D(t_cal))
  *
- *   orientation_q(t) = Q_BELLY_DOWN ⊗ q_R_to_D(t) ⊗ conj(q_ref)
- *
- * At t_cal: Q_BELLY_DOWN ⊗ identity = Q_BELLY_DOWN (belly-to-earth pose).
- * At other times: AHRS-tracked rotation composes on top.
- * Heading (yaw) is resolved by the user's azimuth wheel on the client.
+ * Premultiplying q_delta_earth ONTO Q_BELLY_DOWN:
+ *   q_out(t) = q_delta_earth(t) ⊗ Q_BELLY_DOWN
+ * applies Earth-frame rotations in world/Base axes (so a horizontal turn about
+ * gravity +Z_E rotates the belly-down mesh horizontally instead of rolling it
+ * about the spine).
  */
 export function interpolateQuaternionsHumanAssisted(
   im2Packets: IM2Packet[],
@@ -732,7 +649,8 @@ export function interpolateQuaternionsHumanAssisted(
 ): QuaternionSample[] {
   const sorted = im2Packets
     .filter(p => p.timeOffset !== undefined)
-    .sort((a, b) => a.timeOffset! - b.timeOffset!);
+    .sort((a, b) => a.timeOffset! - b.timeOffset!)
+    .map(p => ({ timeOffset: p.timeOffset!, q: { w: p.q0, x: p.q1, y: p.q2, z: p.q3 } }));
 
   if (sorted.length < 2) return [];
 
@@ -740,33 +658,11 @@ export function interpolateQuaternionsHumanAssisted(
   const results: QuaternionSample[] = [];
 
   for (const targetT of targetTimeOffsets) {
-    if (targetT < sorted[0].timeOffset! || targetT > sorted[sorted.length - 1].timeOffset!) {
-      continue;
-    }
+    const q_D_to_R = slerpSampleAt(sorted, targetT);
+    if (!q_D_to_R) continue;
 
-    let before = sorted[0];
-    let after = sorted[1];
-    for (let i = 0; i < sorted.length - 1; i++) {
-      if (sorted[i].timeOffset! <= targetT && sorted[i + 1].timeOffset! > targetT) {
-        before = sorted[i];
-        after = sorted[i + 1];
-        break;
-      }
-    }
-
-    const dt = after.timeOffset! - before.timeOffset!;
-    const t = dt > 0 ? (targetT - before.timeOffset!) / dt : 0;
-
-    const q_before: Quaternion = { w: before.q0, x: before.q1, y: before.q2, z: before.q3 };
-    const q_after: Quaternion = { w: after.q0, x: after.q1, y: after.q2, z: after.q3 };
-    const q_R_to_D = slerp(q_before, q_after, t);
-
-    // AHRS-relative rotation from calibration pose
-    const q_delta = qNormalize(qMultiply(q_R_to_D, q_ref_inv));
-
-    // Premultiply belly-down: at t_cal this gives the belly-down pose,
-    // at other times the AHRS delta composes on top.
-    const q_out = qNormalize(qMultiply(Q_BELLY_DOWN, q_delta));
+    const q_delta_earth = qNormalize(qMultiply(q_D_to_R, q_ref_inv));
+    const q_out = qNormalize(qMultiply(q_delta_earth, Q_BELLY_DOWN));
 
     results.push({ timeOffset: targetT, q: q_out });
   }
@@ -777,43 +673,22 @@ export function interpolateQuaternionsHumanAssisted(
 // ─── Shared Utilities ──────────────────────────────────────────
 
 /**
- * Compute body orientation quaternion at a given time.
+ * Compute active body orientation quaternion in AHRS Earth frame:
+ *   q_B→R(t) = q_D→R(t) ⊗ conj(q_D→B)
  *
- * q_R→B(t) = q_D→B ⊗ q_R→D(t)
- *
- * The AHRS quaternion q(t) from $PIM2 represents Earth→Sensor (R→D).
- * We chain it with the fixed q_D→B to get the body orientation relative
- * to the AHRS reference frame.
+ * (Fusion $PIM2 is q_D→R, Sensor → Earth.)
  */
 export function computeBodyOrientation(
   q_D_to_B: Quaternion,
-  q_R_to_D: Quaternion
+  q_D_to_R: Quaternion
 ): Quaternion {
-  return qNormalize(qMultiply(q_D_to_B, q_R_to_D));
+  return qNormalize(qMultiply(q_D_to_R, qConjugate(q_D_to_B)));
 }
 
 /**
- * Construct a quaternion representing a rotation about the NED Z-axis (down)
- * by a given angle in degrees.  Used for the NED→BaseExitFrame yaw rotation.
- */
-function yawQuaternion(angle_deg: number): Quaternion {
-  const halfAngle = (angle_deg * Math.PI / 180) / 2;
-  return { w: Math.cos(halfAngle), x: 0, y: 0, z: Math.sin(halfAngle) };
-}
-
-/**
- * Interpolate quaternion samples from $PIM2 onto GNSS time points,
- * producing body orientation in the Base Exit Frame.
- *
- * Full chain:
- *   q_BEF→B(t) = q_D→B ⊗ q_R→D(t) ⊗ q_NED→R ⊗ q_BEF→NED
- *
- * Where q_BEF→NED is a yaw rotation by the jump run track angle
- * (the Base Exit Frame X-axis is aligned with the aircraft track,
- * while NED X-axis is North).
- *
- * If q_NED_to_R is null (heading correction unavailable), the output
- * is q_R→B — correct pitch/roll but arbitrary heading.
+ * Interpolate $PIM2 quaternions onto target timestamps, producing active
+ * Body → Base Exit Frame quaternions:
+ *   q_B→BEF(t) = q_NED→BEF ⊗ q_R→NED ⊗ q_D→R(t) ⊗ q_B→D
  */
 export function interpolateQuaternionsToTimePoints(
   im2Packets: IM2Packet[],
@@ -822,60 +697,30 @@ export function interpolateQuaternionsToTimePoints(
   q_NED_to_R: Quaternion | null,
   jumpRunTrack_degT: number
 ): QuaternionSample[] {
-  // Filter to packets with valid timeOffset, sorted by time
   const sorted = im2Packets
     .filter(p => p.timeOffset !== undefined)
-    .sort((a, b) => a.timeOffset! - b.timeOffset!);
+    .sort((a, b) => a.timeOffset! - b.timeOffset!)
+    .map(p => ({ timeOffset: p.timeOffset!, q: { w: p.q0, x: p.q1, y: p.q2, z: p.q3 } }));
 
   if (sorted.length < 2) return [];
 
-  // Pre-compute the fixed portion of the chain.
-  // q_BEF→NED: Base Exit Frame to NED is a yaw by the jump run track angle.
-  // The BEF X-axis points along the track heading; NED X-axis points North.
-  // So NED = rotate BEF by +track angle about Z (down).
-  // Therefore BEF→NED = yaw(+track), and NED→BEF = yaw(-track).
-  const q_BEF_to_NED = yawQuaternion(jumpRunTrack_degT);
+  const q_B_to_D = qConjugate(q_D_to_B);
+  const q_NED_to_BEF = yawQuaternion(-jumpRunTrack_degT);
 
-  // The fixed suffix applied after each q_R→D(t):
-  //   suffix = q_NED→R ⊗ q_BEF→NED   (if heading correction available)
-  //   suffix = identity               (if not — output stays in R-frame)
-  let suffix: Quaternion | null = null;
-  if (q_NED_to_R) {
-    suffix = qNormalize(qMultiply(q_NED_to_R, q_BEF_to_NED));
-  }
+  // Prefix applied in Earth/NED frame: q_NED→BEF ⊗ q_R→NED
+  const prefix = q_NED_to_R
+    ? qNormalize(qMultiply(q_NED_to_BEF, qConjugate(q_NED_to_R)))
+    : null;
 
   const results: QuaternionSample[] = [];
 
   for (const targetT of targetTimeOffsets) {
-    // Find bracketing samples
-    if (targetT < sorted[0].timeOffset! || targetT > sorted[sorted.length - 1].timeOffset!) {
-      continue; // Outside PIM2 data range
-    }
+    const q_D_to_R = slerpSampleAt(sorted, targetT);
+    if (!q_D_to_R) continue;
 
-    let before = sorted[0];
-    let after = sorted[1];
-
-    for (let i = 0; i < sorted.length - 1; i++) {
-      if (sorted[i].timeOffset! <= targetT && sorted[i + 1].timeOffset! > targetT) {
-        before = sorted[i];
-        after = sorted[i + 1];
-        break;
-      }
-    }
-
-    // SLERP the raw AHRS quaternion
-    const dt = after.timeOffset! - before.timeOffset!;
-    const t = dt > 0 ? (targetT - before.timeOffset!) / dt : 0;
-
-    const q_R_to_D_before: Quaternion = { w: before.q0, x: before.q1, y: before.q2, z: before.q3 };
-    const q_R_to_D_after: Quaternion = { w: after.q0, x: after.q1, y: after.q2, z: after.q3 };
-
-    const q_R_to_D = slerp(q_R_to_D_before, q_R_to_D_after, t);
-
-    // Chain: q_D→B ⊗ q_R→D(t) ⊗ suffix
-    let q_out = computeBodyOrientation(q_D_to_B, q_R_to_D);
-    if (suffix) {
-      q_out = qNormalize(qMultiply(q_out, suffix));
+    let q_out = qNormalize(qMultiply(q_D_to_R, q_B_to_D));
+    if (prefix) {
+      q_out = qNormalize(qMultiply(prefix, q_out));
     }
 
     results.push({ timeOffset: targetT, q: q_out });

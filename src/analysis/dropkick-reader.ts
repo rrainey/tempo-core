@@ -119,6 +119,16 @@ export interface IM2Packet extends PacketStub<typeof im2SentenceId> {
 	timeOffset?: number;  // seconds from log start (computed from PTH correlation)
 }
 
+const magSentenceId: "_MAG" = "_MAG";
+
+export interface MagPacket extends PacketStub<typeof magSentenceId> {
+	timestamp_ms: number;
+	magX_uT: number;
+	magY_uT: number;
+	magZ_uT: number;
+	timeOffset?: number;  // seconds from log start (computed from PTH correlation)
+}
+
 const verSentenceId: "_VER" = "_VER";
 
 interface LogVersionPacket extends PacketStub<typeof verSentenceId> {
@@ -171,7 +181,7 @@ export enum ReaderState {
 }
 
 type CustomPackets = TimeHackPacket | EnvironmentPacket | IMUPacket |
-	LogVersionPacket | UBloxTextPacket | IM2Packet | EnvironmentSurfacePacket |	FixPacket | StatePacket;
+	LogVersionPacket | UBloxTextPacket | IM2Packet | MagPacket | EnvironmentSurfacePacket | FixPacket | StatePacket;
 
 class CustomPacketFactory extends DefaultPacketFactory<CustomPackets> {
 
@@ -212,6 +222,15 @@ class CustomPacketFactory extends DefaultPacketFactory<CustomPackets> {
 					q1: parseFloat(fields[3]),
 					q2: parseFloat(fields[4]),
 					q3: parseFloat(fields[5]),
+				};
+			}
+			else if (stub.sentenceId === magSentenceId) {
+				return {
+					...initStubFields(stub, magSentenceId),
+					timestamp_ms: parseInt(fields[1], 10),
+					magX_uT: parseFloat(fields[2]),
+					magY_uT: parseFloat(fields[3]),
+					magZ_uT: parseFloat(fields[4]),
 				};
 			}
 			else if (stub.sentenceId === envSurfaceElevationId) {
@@ -311,6 +330,7 @@ export class DropkickReader {
 		this.lastDeviceState = 'LOGGING';
 		this.im2Packets = [];
 		this.imuPackets = [];
+		this.magPackets = [];
 		this.rejectedSentenceCount = 0;
 
 	}
@@ -360,6 +380,7 @@ export class DropkickReader {
 	lastDeviceState: string;
 	im2Packets: IM2Packet[];					// $PIM2 AHRS quaternion packets (20Hz)
 	imuPackets: IMUPacket[];					// raw $PIMU accel/gyro packets (20Hz), full rate
+	magPackets: MagPacket[];					// calibrated $PMAG magnetometer packets (20Hz, uT)
 	rejectedSentenceCount: number;				// malformed / checksum-failed sentences dropped
 
 
@@ -433,6 +454,7 @@ export class DropkickReader {
 		res = res.replace("$PENV", "$P_ENV");
 		res = res.replace("$PIMU", "$P_IMU");
 		res = res.replace("$PIM2", "$P_IM2");
+		res = res.replace("$PMAG", "$P_MAG");
 		res = res.replace("$PVER", "$P_VER");
 		res = res.replace("$PSFC", "$P_SFC");
 		res = res.replace("$PFIX", "$P_FIX");
@@ -650,6 +672,20 @@ export class DropkickReader {
 						const timeOffset = this.lastTimeOffset_sec +
 							(packet.timestamp_ms - this.lastTimeHackTimestamp_ms + this.timeHackSerialAdjustment_ms) / 1000.0;
 						this.im2Packets.push({ ...packet, timeOffset });
+					}
+
+					else if (packet.sentenceId === magSentenceId) {
+						if (
+							!Number.isFinite(packet.magX_uT) ||
+							!Number.isFinite(packet.magY_uT) ||
+							!Number.isFinite(packet.magZ_uT)
+						) {
+							this.rejectedSentenceCount++;
+							break;
+						}
+						const timeOffset = this.lastTimeOffset_sec +
+							(packet.timestamp_ms - this.lastTimeHackTimestamp_ms + this.timeHackSerialAdjustment_ms) / 1000.0;
+						this.magPackets.push({ ...packet, timeOffset });
 					}
 
 					else if (packet.sentenceId === envSentenceId) {

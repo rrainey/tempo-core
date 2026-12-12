@@ -3,6 +3,7 @@ export * from './dropkick-tools';
 export * from './event-detector';
 export * from './jump-time';
 export * from './landing-flare';
+export * from './offline-ahrs';
 export * from './torso-orientation';
 export * from './opening-anomalies';
 export * from './gps-path-utils';
